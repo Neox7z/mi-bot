@@ -76,26 +76,58 @@ def spotify_query(url):
     except Exception:
         pass
     if not title:
-        title = requests.get("https://open.spotify.com/oembed", params={"url": url},
-                             timeout=15).json()["title"]
-    return f"ytsearch1:{title} audio"
+        try:
+            title = requests.get("https://open.spotify.com/oembed", params={"url": url},
+                                 timeout=15).json()["title"]
+        except Exception:
+            pass
+    if not title:
+        raise RuntimeError("No pude obtener el título de la canción de Spotify.")
+    return f"ytsearch1:{title}"
 
 def download(target, mode, outdir):
-    opts = {"outtmpl": f"{outdir}/%(title).80s.%(ext)s", "noplaylist": True, "quiet": True,
-            "no_warnings": True, "restrictfilenames": True, "max_filesize": MAX_BYTES}
+    opts = {
+        "outtmpl": f"{outdir}/%(title).80s.%(ext)s",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "restrictfilenames": True,
+        "max_filesize": MAX_BYTES,
+        "retries": 3,
+        "fragment_retries": 3,
+        "extractor_retries": 3,
+        "http_headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+        # Ayuda contra detección de bots de YouTube
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android", "web"],
+                "skip": ["hls", "dash"],
+            }
+        },
+    }
+
     if os.path.exists("cookies.txt"):
         opts["cookiefile"] = "cookies.txt"
+
     if mode == "audio":
         opts["format"] = "bestaudio/best"
-        opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
-                                   "preferredquality": "128"}]
+        opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "128"
+        }]
     else:
         opts["format"] = "b[height<=720][ext=mp4]/b[height<=720]/b"
+
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([target])
-    files = [f for f in glob.glob(f"{outdir}/*") if not f.endswith(".part")]
+
+    files = [f for f in glob.glob(f"{outdir}/*") if not f.endswith(".part") and not f.endswith(".ytdl")]
     if not files:
-        raise RuntimeError("No se generó ningún archivo (puede pesar más de 50 MB).")
+        raise RuntimeError("No se generó ningún archivo (puede pesar más de 50 MB o YouTube bloqueó la descarga).")
     return max(files, key=os.path.getsize)
 
 def direct_download(url, outdir):
@@ -141,19 +173,33 @@ async def run_download(msg, url, mode):
                                      "(enlaces /track/), no álbumes ni playlists.")
                 return
             target = await asyncio.to_thread(spotify_query, url)
+
         path, err = None, None
         try:
             path = await asyncio.to_thread(download, target, mode, tmp)
         except Exception as e:
             err = e
+            log.exception("yt-dlp error")
+
         if not path:
             path = await asyncio.to_thread(direct_download, url, tmp)
+
         if not path:
-            await msg.reply_text(f"😕 No pude descargarlo.\n{str(err)[:300] if err else ''}")
+            error_msg = str(err)[:400] if err else ""
+            if "Sign in to confirm" in error_msg or "not a bot" in error_msg:
+                await msg.reply_text(
+                    "😕 YouTube está bloqueando la descarga (detección de bots).\n\n"
+                    "Prueba con otro enlace o espera un rato. Las canciones de Spotify "
+                    "a veces fallan por esta razón."
+                )
+            else:
+                await msg.reply_text(f"😕 No pude descargarlo.\n{error_msg}")
             return
+
         if os.path.getsize(path) > MAX_BYTES:
             await msg.reply_text("El archivo pesa más de 50 MB y Telegram no me deja enviarlo.")
             return
+
         await send_file(msg, path)
     except Exception as e:
         log.exception("download error")
