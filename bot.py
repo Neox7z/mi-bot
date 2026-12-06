@@ -63,18 +63,13 @@ def ask(uid, parts):
 
 
 def spotify_query(url):
-    """Obtiene el título de la canción de Spotify y prepara la búsqueda en YouTube."""
     title = None
-    artist = None
-
-    # Intento 1: oEmbed (más limpio)
     try:
         data = requests.get("https://open.spotify.com/oembed", params={"url": url}, timeout=12).json()
         title = data.get("title")
     except Exception:
         pass
 
-    # Intento 2: scrapear el title de la página
     if not title:
         try:
             html = requests.get(url, headers={
@@ -83,28 +78,15 @@ def spotify_query(url):
             }, timeout=12).text
             m = re.search(r"<title>(.*?)</title>", html, re.S)
             if m:
-                raw = m.group(1).replace(" | Spotify", "").strip()
-                # Formato típico: "Song Name - Artist"
-                if " - " in raw:
-                    parts = raw.split(" - ", 1)
-                    title = parts[0].strip()
-                    artist = parts[1].strip()
-                else:
-                    title = raw
+                title = m.group(1).replace(" | Spotify", "").strip()
         except Exception:
             pass
 
     if not title:
         raise RuntimeError("No pude obtener el nombre de la canción de Spotify.")
 
-    # Limpiar el título
     title = re.sub(r"\s*\(.*?\)", "", title).strip()
-    query = title
-    if artist:
-        query = f"{title} {artist}"
-
-    # Usamos ytsearch1 para tomar el primer resultado
-    return f"ytsearch1:{query} audio"
+    return f"ytsearch1:{title}"
 
 def download(target, mode, outdir):
     opts = {
@@ -114,24 +96,21 @@ def download(target, mode, outdir):
         "no_warnings": True,
         "restrictfilenames": True,
         "max_filesize": MAX_BYTES,
-        "retries": 5,
-        "fragment_retries": 5,
-        "extractor_retries": 3,
+        "retries": 3,
+        "fragment_retries": 3,
         "socket_timeout": 30,
         "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9",
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
         },
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "ios", "mweb"],
+                "player_client": ["android"],
             }
         },
     }
 
     if os.path.exists("cookies.txt"):
         opts["cookiefile"] = "cookies.txt"
-        log.info("Usando cookies.txt")
 
     if mode == "audio":
         opts["format"] = "bestaudio/best"
@@ -191,11 +170,10 @@ async def run_download(msg, url, mode):
 
         if "open.spotify.com" in url:
             if "/track/" not in url:
-                await msg.reply_text("Solo puedo descargar canciones individuales de Spotify (enlaces que tengan /track/).")
+                await msg.reply_text("Solo puedo con canciones individuales de Spotify (/track/).")
                 return
             try:
                 target = await asyncio.to_thread(spotify_query, url)
-                log.info(f"Spotify → búsqueda: {target}")
             except Exception as e:
                 await msg.reply_text(f"No pude leer la canción de Spotify: {str(e)[:200]}")
                 return
@@ -214,22 +192,21 @@ async def run_download(msg, url, mode):
             error_msg = str(err)[:400] if err else ""
             if "Sign in to confirm" in error_msg or "not a bot" in error_msg.lower():
                 await msg.reply_text(
-                    "😕 YouTube está bloqueando esta descarga.\n\n"
-                    "Los enlaces directos de YouTube suelen funcionar mejor. "
-                    "Las canciones de Spotify a veces fallan por esta razón."
+                    "😕 YouTube está bloqueando las descargas desde este servidor.\n\n"
+                    "Esto es temporal. Prueba de nuevo en unos minutos o usa otro enlace."
                 )
             else:
                 await msg.reply_text(f"😕 No pude descargarlo.\n{error_msg[:280]}")
             return
 
         if os.path.getsize(path) > MAX_BYTES:
-            await msg.reply_text("El archivo pesa más de 50 MB y Telegram no permite enviarlo.")
+            await msg.reply_text("El archivo pesa más de 50 MB.")
             return
 
         await send_file(msg, path)
     except Exception as e:
         log.exception("download error")
-        await msg.reply_text(f"😕 Error al descargar: {str(e)[:300]}")
+        await msg.reply_text(f"😕 Error: {str(e)[:300]}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -249,14 +226,12 @@ def build_docx(md, path):
     for line in md.splitlines():
         if not line.strip(): continue
         m = re.match(r"^(#{1,3})\s+(.*)", line)
-        if m:
-            d.add_heading(clean(m.group(2)), level=len(m.group(1)))
+        if m: d.add_heading(clean(m.group(2)), level=len(m.group(1)))
         elif re.match(r"^\s*[-*•]\s+", line):
             d.add_paragraph(clean(re.sub(r"^\s*[-*•]\s+", "", line)), style="List Bullet")
         elif re.match(r"^\s*\d+[.)]\s+", line):
             d.add_paragraph(clean(re.sub(r"^\s*\d+[.)]\s+", "", line)), style="List Number")
-        else:
-            d.add_paragraph(clean(line))
+        else: d.add_paragraph(clean(line))
     d.save(path)
 
 def build_pdf(md, path):
@@ -270,22 +245,18 @@ def build_pdf(md, path):
         if not line.strip():
             story.append(Spacer(1, 6)); continue
         m = re.match(r"^(#{1,3})\s+(.*)", line)
-        if m:
-            story.append(Paragraph(fix(m.group(2)), st[f"Heading{len(m.group(1))}"]))
+        if m: story.append(Paragraph(fix(m.group(2)), st[f"Heading{len(m.group(1))}"]))
         elif re.match(r"^\s*[-*•]\s+", line):
             story.append(Paragraph("• " + fix(re.sub(r"^\s*[-*•]\s+", "", line)), st["BodyText"]))
-        else:
-            story.append(Paragraph(fix(line), st["BodyText"]))
+        else: story.append(Paragraph(fix(line), st["BodyText"]))
     SimpleDocTemplate(path, pagesize=A4).build(story)
 
 def build_xlsx(text, path):
     from openpyxl import Workbook
     from openpyxl.styles import Font
     wb = Workbook(); ws = wb.active
-    for row in csv.reader(io.StringIO(text)):
-        ws.append(row)
-    for c in ws[1]:
-        c.font = Font(bold=True)
+    for row in csv.reader(io.StringIO(text)): ws.append(row)
+    for c in ws[1]: c.font = Font(bold=True)
     for col in ws.columns:
         ws.column_dimensions[col[0].column_letter].width = min(50, max(len(str(c.value or "")) for c in col) + 2)
     wb.save(path)
@@ -305,24 +276,19 @@ async def handle_file_request(update, kind, request):
         with open(path, "rb") as f:
             await msg.reply_document(f, read_timeout=120, write_timeout=120)
     except Exception as e:
-        log.exception("file gen error")
         await msg.reply_text(f"😕 No pude generar el archivo: {str(e)[:300]}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    if not allowed(uid):
+    if not allowed(update.effective_user.id):
         await update.message.reply_text("No tienes permiso para usar este bot.")
         return
     await update.message.reply_text(
         "¡Hola! 👋 Soy tu asistente.\n\n"
-        "Puedo:\n"
-        "• Chatear contigo (Gemini)\n"
-        "• Descargar videos/audio de YouTube y Spotify\n"
-        "• Generar documentos (Word, PDF, Excel)\n"
-        "🖼 Envíame una foto y la analizo.\n\n"
+        "Puedo:\n• Chatear contigo (Gemini)\n• Descargar de YouTube y Spotify\n"
+        "• Generar documentos (Word, PDF, Excel)\n🖼 Analizar fotos\n\n"
         "/nuevo reinicia la conversación.")
 
 async def nuevo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -330,8 +296,7 @@ async def nuevo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🧹 Conversación reiniciada.")
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    if not allowed(uid): return
+    if not allowed(update.effective_user.id): return
     text = update.message.text or ""
     try:
         m = re.search(r"https?://\S+", text)
@@ -353,28 +318,25 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await handle_file_request(update, KIND.get(kind, kind), text)
             return
         await update.message.chat.send_action("typing")
-        answer = await asyncio.to_thread(ask, uid, text)
+        answer = await asyncio.to_thread(ask, update.effective_user.id, text)
         for part in split_text(answer):
             await update.message.reply_text(part)
     except Exception as e:
-        log.exception("text error")
-        await update.message.reply_text(f"⚠️ Ocurrió un error: {str(e)[:300]}")
+        await update.message.reply_text(f"⚠️ Error: {str(e)[:300]}")
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    if not allowed(uid): return
+    if not allowed(update.effective_user.id): return
     try:
         await update.message.chat.send_action("typing")
         f = await update.message.photo[-1].get_file()
         data = bytes(await f.download_as_bytearray())
         parts = [types.Part.from_bytes(data=data, mime_type="image/jpeg"),
-                 update.message.caption or "Describe esta imagen y ayúdame con lo que se vea."]
-        answer = await asyncio.to_thread(ask, uid, parts)
+                 update.message.caption or "Describe esta imagen."]
+        answer = await asyncio.to_thread(ask, update.effective_user.id, parts)
         for part in split_text(answer):
             await update.message.reply_text(part)
     except Exception as e:
-        log.exception("photo error")
-        await update.message.reply_text(f"⚠️ Ocurrió un error: {str(e)[:300]}")
+        await update.message.reply_text(f"⚠️ Error: {str(e)[:300]}")
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -384,7 +346,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mode, key = q.data.split("|", 1)
     url = context.user_data.get("urls", {}).get(key)
     if not url:
-        await q.edit_message_text("Ese enlace expiró, envíalo otra vez."); return
+        await q.edit_message_text("Ese enlace expiró."); return
     await q.edit_message_text("⏳ Descargando...")
     await run_download(q.message, url, mode)
 
