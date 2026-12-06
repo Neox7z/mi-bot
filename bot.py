@@ -17,7 +17,7 @@ TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 ALLOWED = {int(x) for x in os.environ.get("ALLOWED_USERS", "").replace(" ", "").split(",") if x}
-MAX_BYTES = 49 * 1024 * 1024  # límite de Telegram para bots: 50 MB
+MAX_BYTES = 49 * 1024 * 1024
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 SYSTEM = ("Eres un asistente útil, amable y directo. Respondes en el idioma del usuario "
@@ -26,7 +26,6 @@ SYSTEM = ("Eres un asistente útil, amable y directo. Respondes en el idioma del
 chats = {}
 
 
-# ---------- servidor mínimo para health check ----------
 class Ping(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
@@ -38,7 +37,6 @@ def start_health():
     threading.Thread(target=HTTPServer(("0.0.0.0", port), Ping).serve_forever, daemon=True).start()
 
 
-# ---------- utilidades ----------
 def allowed(uid): return not ALLOWED or uid in ALLOWED
 
 def split_text(t, n=4000):
@@ -64,26 +62,49 @@ def ask(uid, parts):
     return get_chat(uid).send_message(parts).text or "(sin respuesta)"
 
 
-# ---------- descargas ----------
 def spotify_query(url):
+    """Obtiene el título de la canción de Spotify y prepara la búsqueda en YouTube."""
     title = None
+    artist = None
+
+    # Intento 1: oEmbed (más limpio)
     try:
-        html = requests.get(url, headers={"Accept-Language": "en", "User-Agent": "Mozilla/5.0"},
-                            timeout=15).text
-        m = re.search(r"<title>(.*?)</title>", html, re.S)
-        if m:
-            title = m.group(1).replace(" | Spotify", "").replace(" - song and lyrics by ", " ")
+        data = requests.get("https://open.spotify.com/oembed", params={"url": url}, timeout=12).json()
+        title = data.get("title")
     except Exception:
         pass
+
+    # Intento 2: scrapear el title de la página
     if not title:
         try:
-            title = requests.get("https://open.spotify.com/oembed", params={"url": url},
-                                 timeout=15).json()["title"]
+            html = requests.get(url, headers={
+                "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+                "Accept-Language": "en"
+            }, timeout=12).text
+            m = re.search(r"<title>(.*?)</title>", html, re.S)
+            if m:
+                raw = m.group(1).replace(" | Spotify", "").strip()
+                # Formato típico: "Song Name - Artist"
+                if " - " in raw:
+                    parts = raw.split(" - ", 1)
+                    title = parts[0].strip()
+                    artist = parts[1].strip()
+                else:
+                    title = raw
         except Exception:
             pass
+
     if not title:
-        raise RuntimeError("No pude obtener el título de la canción de Spotify.")
-    return f"ytsearch1:{title}"
+        raise RuntimeError("No pude obtener el nombre de la canción de Spotify.")
+
+    # Limpiar el título
+    title = re.sub(r"\s*\(.*?\)", "", title).strip()
+    query = title
+    if artist:
+        query = f"{title} {artist}"
+
+    # Usamos ytsearch1 para tomar el primer resultado
+    return f"ytsearch1:{query} audio"
 
 def download(target, mode, outdir):
     opts = {
@@ -95,26 +116,22 @@ def download(target, mode, outdir):
         "max_filesize": MAX_BYTES,
         "retries": 5,
         "fragment_retries": 5,
-        "extractor_retries": 5,
+        "extractor_retries": 3,
         "socket_timeout": 30,
         "http_headers": {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Accept-Language": "en-US,en;q=0.9",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         },
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "ios", "mweb", "web"],
+                "player_client": ["android", "ios", "mweb"],
             }
         },
     }
 
-    # Usar cookies si existen
     if os.path.exists("cookies.txt"):
         opts["cookiefile"] = "cookies.txt"
         log.info("Usando cookies.txt")
-    else:
-        log.info("No se encontró cookies.txt")
 
     if mode == "audio":
         opts["format"] = "bestaudio/best"
@@ -171,11 +188,17 @@ async def run_download(msg, url, mode):
     try:
         await msg.chat.send_action("upload_document")
         target = url
+
         if "open.spotify.com" in url:
             if "/track/" not in url:
-                await msg.reply_text("Por ahora solo puedo con canciones individuales de Spotify (enlaces /track/).")
+                await msg.reply_text("Solo puedo descargar canciones individuales de Spotify (enlaces que tengan /track/).")
                 return
-            target = await asyncio.to_thread(spotify_query, url)
+            try:
+                target = await asyncio.to_thread(spotify_query, url)
+                log.info(f"Spotify → búsqueda: {target}")
+            except Exception as e:
+                await msg.reply_text(f"No pude leer la canción de Spotify: {str(e)[:200]}")
+                return
 
         path, err = None, None
         try:
@@ -188,19 +211,19 @@ async def run_download(msg, url, mode):
             path = await asyncio.to_thread(direct_download, url, tmp)
 
         if not path:
-            error_msg = str(err)[:500] if err else ""
+            error_msg = str(err)[:400] if err else ""
             if "Sign in to confirm" in error_msg or "not a bot" in error_msg.lower():
                 await msg.reply_text(
-                    "😕 YouTube está bloqueando la descarga.\n\n"
-                    "Para solucionarlo de forma permanente necesito un archivo de cookies. "
-                    "Dile a Grok que te explique cómo conseguirlo."
+                    "😕 YouTube está bloqueando esta descarga.\n\n"
+                    "Los enlaces directos de YouTube suelen funcionar mejor. "
+                    "Las canciones de Spotify a veces fallan por esta razón."
                 )
             else:
-                await msg.reply_text(f"😕 No pude descargarlo.\n{error_msg[:300]}")
+                await msg.reply_text(f"😕 No pude descargarlo.\n{error_msg[:280]}")
             return
 
         if os.path.getsize(path) > MAX_BYTES:
-            await msg.reply_text("El archivo pesa más de 50 MB y Telegram no me deja enviarlo.")
+            await msg.reply_text("El archivo pesa más de 50 MB y Telegram no permite enviarlo.")
             return
 
         await send_file(msg, path)
@@ -211,7 +234,6 @@ async def run_download(msg, url, mode):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ---------- generación de documentos ----------
 FILE_RE = re.compile(r"(?i)\b(genera|crea|haz|escribe|quiero|necesito)\s+(?:un\s+|una\s+)?(docx|pdf|xlsx|excel|word|documento)\b", re.I)
 KIND = {"word": "docx", "documento": "docx", "excel": "xlsx"}
 
@@ -225,8 +247,7 @@ def build_docx(md, path):
     from docx import Document
     d = Document()
     for line in md.splitlines():
-        if not line.strip():
-            continue
+        if not line.strip(): continue
         m = re.match(r"^(#{1,3})\s+(.*)", line)
         if m:
             d.add_heading(clean(m.group(2)), level=len(m.group(1)))
@@ -266,8 +287,7 @@ def build_xlsx(text, path):
     for c in ws[1]:
         c.font = Font(bold=True)
     for col in ws.columns:
-        ws.column_dimensions[col[0].column_letter].width = min(
-            50, max(len(str(c.value or "")) for c in col) + 2)
+        ws.column_dimensions[col[0].column_letter].width = min(50, max(len(str(c.value or "")) for c in col) + 2)
     wb.save(path)
 
 async def handle_file_request(update, kind, request):
@@ -291,7 +311,6 @@ async def handle_file_request(update, kind, request):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ---------- handlers ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if not allowed(uid):
