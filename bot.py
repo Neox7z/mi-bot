@@ -26,7 +26,7 @@ SYSTEM = ("Eres un asistente útil, amable y directo. Respondes en el idioma del
 chats = {}
 
 
-# ---------- servidor mínimo para que Render/UptimeRobot mantengan vivo el bot ----------
+# ---------- servidor mínimo para health check ----------
 class Ping(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
@@ -93,24 +93,28 @@ def download(target, mode, outdir):
         "no_warnings": True,
         "restrictfilenames": True,
         "max_filesize": MAX_BYTES,
-        "retries": 3,
-        "fragment_retries": 3,
-        "extractor_retries": 3,
+        "retries": 5,
+        "fragment_retries": 5,
+        "extractor_retries": 5,
+        "socket_timeout": 30,
         "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Accept-Language": "en-US,en;q=0.9",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         },
-        # Ayuda contra detección de bots de YouTube
         "extractor_args": {
             "youtube": {
-                "player_client": ["android", "web"],
-                "skip": ["hls", "dash"],
+                "player_client": ["android", "ios", "mweb", "web"],
             }
         },
     }
 
+    # Usar cookies si existen
     if os.path.exists("cookies.txt"):
         opts["cookiefile"] = "cookies.txt"
+        log.info("Usando cookies.txt")
+    else:
+        log.info("No se encontró cookies.txt")
 
     if mode == "audio":
         opts["format"] = "bestaudio/best"
@@ -125,9 +129,9 @@ def download(target, mode, outdir):
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([target])
 
-    files = [f for f in glob.glob(f"{outdir}/*") if not f.endswith(".part") and not f.endswith(".ytdl")]
+    files = [f for f in glob.glob(f"{outdir}/*") if not f.endswith((".part", ".ytdl", ".temp"))]
     if not files:
-        raise RuntimeError("No se generó ningún archivo (puede pesar más de 50 MB o YouTube bloqueó la descarga).")
+        raise RuntimeError("No se generó ningún archivo.")
     return max(files, key=os.path.getsize)
 
 def direct_download(url, outdir):
@@ -169,8 +173,7 @@ async def run_download(msg, url, mode):
         target = url
         if "open.spotify.com" in url:
             if "/track/" not in url:
-                await msg.reply_text("Por ahora solo puedo con canciones individuales de Spotify "
-                                     "(enlaces /track/), no álbumes ni playlists.")
+                await msg.reply_text("Por ahora solo puedo con canciones individuales de Spotify (enlaces /track/).")
                 return
             target = await asyncio.to_thread(spotify_query, url)
 
@@ -185,15 +188,15 @@ async def run_download(msg, url, mode):
             path = await asyncio.to_thread(direct_download, url, tmp)
 
         if not path:
-            error_msg = str(err)[:400] if err else ""
-            if "Sign in to confirm" in error_msg or "not a bot" in error_msg:
+            error_msg = str(err)[:500] if err else ""
+            if "Sign in to confirm" in error_msg or "not a bot" in error_msg.lower():
                 await msg.reply_text(
-                    "😕 YouTube está bloqueando la descarga (detección de bots).\n\n"
-                    "Prueba con otro enlace o espera un rato. Las canciones de Spotify "
-                    "a veces fallan por esta razón."
+                    "😕 YouTube está bloqueando la descarga.\n\n"
+                    "Para solucionarlo de forma permanente necesito un archivo de cookies. "
+                    "Dile a Grok que te explique cómo conseguirlo."
                 )
             else:
-                await msg.reply_text(f"😕 No pude descargarlo.\n{error_msg}")
+                await msg.reply_text(f"😕 No pude descargarlo.\n{error_msg[:300]}")
             return
 
         if os.path.getsize(path) > MAX_BYTES:
